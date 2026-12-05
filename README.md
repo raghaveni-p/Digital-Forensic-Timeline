@@ -1,156 +1,437 @@
 # Digital Forensic Timeline Reconstruction
 
-Rule-based, explainable implementation of the seven-stage pipeline from
-*An Explainable Framework for Digital Forensic Timeline Reconstruction Using Heterogeneous System Logs*,
-restricted to three log sources: **Windows / Sysmon**, **Firewall / Network**, **VPN / Auth**.
+An explainable digital forensic investigation system that combines a **seven-stage rule-based forensic pipeline** with **experimental unsupervised machine learning** for anomaly detection.
 
-Stack: Python 3.10+, pandas, NetworkX, SQLite, Streamlit, matplotlib. No ML, no external APIs, no Docker.
+Based on *An Explainable Framework for Digital Forensic Timeline Reconstruction Using Heterogeneous System Logs*, the project analyzes three log sources:
 
+- Windows / Sysmon
+- Firewall / Network
+- VPN / Auth
+
+**Technology Stack:** Python 3.10+, pandas, NetworkX, SQLite, Streamlit, matplotlib, scikit-learn.
+
+No external APIs or Docker are required.
+
+## System Architecture
+
+### Rule-Based Forensic Pipeline
+
+```text
+Log Collection
+      |
+Log Normalization
+      |
+Event Extraction
+      |
+Entity Resolution
+      |
+Cross-Source Event Graph
+      |
+Timeline Reconstruction
+      |
+Investigation Report
 ```
-Log Collection -> Log Normalization -> Event Extraction -> Entity Resolution
--> Cross-Source Event Graph -> Timeline Reconstruction -> Investigation Report
+
+### Machine Learning Integration
+
+```text
+Forensic Pipeline
+      |
+Extracted Forensic Events
+      |
+Feature Engineering
+      |
+Data Preprocessing
+      |
+Isolation Forest Models
+      |
+Anomaly Detection
+      |
+Model Comparison and Evaluation
+      |
+ML Analysis Dashboard and Final Report
 ```
 
-## Run it
+## Run the Project
+
+Install dependencies:
 
 ```bash
 pip install -r requirements.txt
-python -m forensic.sample_data          # (re)generate synthetic sample logs   -> data/samples/
-python -m forensic.pipeline             # run end-to-end on the samples, print the top report
-python -m forensic.evaluate             # score the top chain against data/samples/ground_truth.json
-python -m pytest -q                     # unit + pipeline + Streamlit page smoke tests
-streamlit run app.py                    # dashboard: Upload / Timeline / Graph / Investigation Report
 ```
 
-## Layout
+Generate sample logs:
 
-| Path | Stage | Contents |
-|---|---|---|
-| `forensic/config.py` | all | Every rule table, weight, threshold and template. Tune here. |
-| `forensic/collection.py` | 1 | `RawLog`, rule-based source detection, file / upload / directory loaders |
-| `forensic/normalization.py` | 2 | Per-source parsers into one canonical schema; AM/PM, epoch and ISO-8601 timestamps -> UTC |
-| `forensic/extraction.py` | 3 | Rule functions per source; each event stores the `rule` id that fired |
-| `forensic/entity_resolution.py` | 4 | Union-find over identifiers with three link rules and per-entity confidence |
-| `forensic/graph_builder.py` | 5 | NetworkX DAG of events; same-entity / temporal edges with transition weights alpha |
-| `forensic/timeline.py` | 6 | Max-suspicion chain search h(P)=prod(alpha), template matching, missing-event detection |
-| `forensic/report.py` | 7 | Attack Confidence Index (Eq. 2) with per-component explanations, evidence, recommendations |
-| `forensic/pipeline.py` | - | Orchestration; `run_pipeline(raw_logs, settings)` -> `PipelineResult` |
-| `forensic/storage.py` | - | SQLite persistence (`data/forensic.db`); runs reload on dashboard start |
-| `forensic/sample_data.py` | - | Seeded synthetic log generator + `ground_truth.json` |
-| `forensic/evaluate.py` | - | Timeline completeness / precision / ordering vs ground truth |
-| `app.py`, `pages/` | UI | Home, Upload, Timeline, Graph, Investigation Report |
-| `ui/common.py`, `ui/plots.py` | UI | Sidebar settings, state, tables, matplotlib figures |
-| `tests/` | - | pytest suite (26 tests) |
+```bash
+python -m forensic.sample_data
+```
 
-## How each module works (what to say when explaining it)
+Run the forensic pipeline:
 
-**1. Log Collection** - reads files as text, never modifies them. Source is detected from shape:
-CSV header with `EventID` -> Windows/Sysmon; `session=`/`client_ip=` keys -> VPN; `<epoch> ... src=` -> firewall.
-The Upload page lets you override the detection.
+```bash
+python -m forensic.pipeline
+```
 
-**2. Log Normalization** - every record becomes the same 22-column schema (`config.CANONICAL_COLUMNS`).
-Timestamp handling: `07/08/2026 10:20:15 PM` (Windows), `1783549215` (firewall epoch) and
-`2026-07-08T22:20:15Z` (VPN ISO-8601) all become the same tz-naive UTC datetime. The Windows clock's
-UTC offset is a setting (`windows_tz_offset_hours`). `CORP\JSmith` -> `jsmith`, image paths -> process
-basename, VPN device labels are qualified by user (`jsmith/User Device`) because "User Device" alone is generic.
+Evaluate the forensic reconstruction:
 
-**3. Event Extraction** - plain `if` rules (`extraction.py`):
-`4624`->LOGIN (logon type 3/7/10 -> LOGIN_REMOTE), `4625`->LOGIN_FAILED, `4672`->PRIVILEGE_ESCALATION,
-`4698`->SCHEDULED_TASK, `4720`->USER_CREATED, `6416`->USB_DEVICE_ATTACHED,
-Sysmon `1`/`4688` process create -> CREDENTIAL_DUMP if the command mentions lsass/mimikatz/procdump/...,
-else POWERSHELL_EXEC if powershell/pwsh, else PROCESS_CREATE; Sysmon `10` with target `lsass.exe` -> CREDENTIAL_DUMP;
-Sysmon `11` -> ARCHIVE_CREATED for .zip/.rar/.7z/... else FILE_CREATE; Sysmon `12-14` on Run/RunOnce keys -> REGISTRY_RUN_KEY.
-Firewall: DENY/DROP -> CONNECTION_BLOCKED; allowed traffic to a DB port from a non-whitelisted client -> DB_ACCESS;
->= 50 MB to a non-internal IP -> EXTERNAL_UPLOAD. VPN: connect -> VPN_LOGIN, auth_failed -> VPN_AUTH_FAILED.
-Each type has a stage and a risk level (benign / suspicious / high) in `config.EVENT_CATALOG`.
-Records matching no rule are not events but still feed entity resolution (e.g. Sysmon 3 network connections).
+```bash
+python -m forensic.evaluate
+```
 
-**4. Entity Resolution** - identifiers are `(kind, value)` pairs: host, ip, session, device.
-Links: identifiers in the same record (`co_occurrence`, 1.0; e.g. Sysmon 3 gives `PC-001 <-> 192.168.1.25`,
-a VPN connect gives `S-4471 <-> 192.168.1.25 <-> jsmith/User Device`), the tunnel IP of a session
-(`vpn_session`, 0.95), and the same user seen in two sources within 60 min (`user_bridge`, 0.70, nearest record only).
-Union-find merges them; entity confidence = mean link confidence. Every link is listed with the record that proves it.
+Run tests:
 
-**5. Cross-Source Event Graph** - nodes are events; edges point forward in time.
-`same_entity` edge when both events belong to one resolved entity within 60 min; `temporal` edge when they share a
-user across entities within 5 min. Edge weight alpha comes from `config.TRANSITION_WEIGHTS`
-(e.g. POWERSHELL_EXEC -> CREDENTIAL_DUMP = 0.95) or from stage order (forward 0.55 / same 0.35 / backward 0.15).
+```bash
+python -m pytest -q
+```
 
-**6. Timeline Reconstruction** - Eq. 1: `h(P) = prod(alpha_i)`. A dynamic programme over the time-ordered DAG finds,
-for every event and chain length, the highest-h chain ending there (only edges with alpha >= 0.5 are followed,
-chains below `chain_threshold` are dropped, ties broken by the smaller time gap). Chains with no suspicious/high event
-are discarded and chains whose evidence set is contained in another chain's are removed. The surviving chain is
-sorted chronologically and compared with the templates in `config.ATTACK_TEMPLATES`; a template stage that is
-absent between two present stages is a **potential missing event** with confidence
-`0.5*coverage + 0.25*[previous stage present] + 0.25*[next stage present]`.
+Start the Streamlit application:
 
-**7. Investigation Report** - Eq. 2: `ACI = w1*S_src + w2*T_coh + w3*R_ent + w4*M_pat`
-- `S_src` = distinct sources with non-benign evidence / 3
-- `T_coh` = mean gap score (1.0 for gaps <= 15 min, linearly to 0.0 at 120 min)
-- `R_ent` = mean confidence of the chain's entities
-- `M_pat` = template coverage x chronological-order score (0 when fewer than two stages match)
-Default weights 0.15 / 0.15 / 0.20 / 0.50, tunable in the sidebar. Tiers follow Table 1 of the paper
-(Low < 35, Medium < 60, High < 82, Critical >= 82). Recommendations are one-line rules per event type.
-The report lists every log source and record id behind the score and can be downloaded as Markdown or JSON.
+```bash
+streamlit run app.py
+```
 
-## Sample data
+The dashboard includes:
 
-`data/samples/` holds three files with the Section-1 scenario injected at 10:20-10:42 UTC on host PC-001
-(user jsmith) plus seeded benign noise from three other hosts, a failed logon, a blocked connection, a legitimate
-app-server DB query and a routine PowerShell job. `ground_truth.json` lists the seven attack events; the pipeline
-never reads it. `python -m forensic.sample_data --seed N` regenerates with different noise (also from the Upload page).
+- Upload
+- Timeline
+- Graph
+- Investigation Report
+- Machine Learning Analysis
 
-Expected result on the bundled sample: chain C01 = LOGIN -> POWERSHELL_EXEC -> CREDENTIAL_DUMP -> VPN_LOGIN ->
-DB_ACCESS -> ARCHIVE_CREATED -> EXTERNAL_UPLOAD on entity PC-001, ACI in the Critical tier, PRIVILEGE_ESCALATION
-flagged as a potential missing event; the failed-logon/blocked-connection noise on PC-003 ranks as a Medium chain.
-Numbers are computed at run time, not stored.
+## Project Structure
 
-## Uploading your own logs
+| Path | Purpose |
+|---|---|
+| `forensic/config.py` | Rule tables, weights, thresholds and templates |
+| `forensic/collection.py` | Log collection and source detection |
+| `forensic/normalization.py` | Converts logs into a canonical schema |
+| `forensic/extraction.py` | Rule-based forensic event extraction |
+| `forensic/entity_resolution.py` | Entity identification and linking |
+| `forensic/graph_builder.py` | Cross-source forensic event graph |
+| `forensic/timeline.py` | Timeline reconstruction and missing-event detection |
+| `forensic/report.py` | Investigation report and Attack Confidence Index |
+| `forensic/pipeline.py` | End-to-end pipeline orchestration |
+| `forensic/storage.py` | SQLite persistence |
+| `forensic/sample_data.py` | Synthetic forensic sample generation |
+| `forensic/evaluate.py` | Forensic reconstruction evaluation |
+| `ml/features.py` | Original 11-feature model feature engineering |
+| `ml/anomaly_model.py` | Primary 11-feature Isolation Forest |
+| `ml/advanced_features.py` | Advanced 15-feature engineering |
+| `ml/advanced_anomaly_model.py` | Advanced Isolation Forest |
+| `ml/compare_models.py` | Original 6-feature vs updated 11-feature comparison |
+| `ml/compare_all_models.py` | Three-model comparison |
+| `ml/feature_ablation.py` | Feature ablation experiment |
+| `ml/evaluate_model.py` | Contamination and model stability evaluation |
+| `ml/prepare_ground_truth.py` | Ground-truth dataset preparation |
+| `ml/evaluate_ground_truth.py` | Known attack event evaluation |
+| `ml/compare_stability.py` | 11-feature vs 15-feature stability comparison |
+| `ml/final_ml_report.py` | Final consolidated ML report generation |
+| `app.py`, `pages/` | Streamlit application and dashboard pages |
+| `ui/` | Shared dashboard components and plots |
+| `tests/` | Automated tests |
+| `outputs/` | ML evaluation results, comparisons and reports |
 
-One file per source, formats as in `data/samples/`:
-- Windows/Sysmon CSV with columns `TimeCreated,Channel,EventID,Computer,User,LogonType,Image,CommandLine,TargetFilename,TargetImage,GrantedAccess,SourceIp,DestinationIp,DestinationPort,Message`
-  (extra columns are ignored; `IpAddress`, `NewProcessName`, `TargetObject` are accepted aliases)
-- Firewall: `<epoch> action=ALLOW|DENY src=<ip> spt=<port> dst=<ip> dpt=<port> proto=TCP bytes_out=<n> bytes_in=<n>`
-- VPN: `<ISO-8601Z> <gateway> action=connect|disconnect|auth_failed user=<u> session=<id> device="<label>" client_ip=<ip> assigned_ip=<ip>`
+## Seven-Stage Forensic Pipeline
 
-## Limitations (mirrors Section 7 of the paper)
+### 1. Log Collection
 
-Synthetic / small logs only; ACI weights and transition weights are hand-set, not learned; entity resolution needs at
-least one record that ties identifiers together (a VPN log with only a session id will not link without the user
-bridge); clock skew is handled only by a global per-source offset.
+Collects Windows/Sysmon, Firewall/Network and VPN/Auth logs from files or uploads. Original records are not modified.
+
+### 2. Log Normalization
+
+Converts different log formats into a common canonical schema. Timestamp formats are normalized into UTC.
+
+### 3. Event Extraction
+
+Uses explainable rule-based logic to identify forensic events such as:
+
+- LOGIN
+- LOGIN_FAILED
+- POWERSHELL_EXEC
+- CREDENTIAL_DUMP
+- PRIVILEGE_ESCALATION
+- ARCHIVE_CREATED
+- DB_ACCESS
+- EXTERNAL_UPLOAD
+- CONNECTION_BLOCKED
+- VPN_LOGIN
+
+Each extracted event contains the rule that triggered it.
+
+### 4. Entity Resolution
+
+Connects identifiers such as hosts, IP addresses, sessions and devices using co-occurrence, VPN session and user-bridge relationships.
+
+### 5. Cross-Source Event Graph
+
+Builds a NetworkX directed graph connecting related forensic events based on entity relationships and temporal proximity.
+
+### 6. Timeline Reconstruction
+
+Uses event relationships and transition weights to reconstruct suspicious activity chains. It also identifies potential missing stages in an attack sequence.
+
+### 7. Investigation Report
+
+Calculates an Attack Confidence Index (ACI) using source diversity, temporal coherence, entity confidence and attack-pattern matching.
+
+The report includes evidence, recommendations and supporting event information.
 
 ## Machine Learning - Anomaly Detection
 
-This project includes an experimental unsupervised machine learning
-module using the Isolation Forest algorithm.
+The project integrates an experimental unsupervised machine learning module using **Isolation Forest**.
 
-### ML Features
-- Extracts 65 forensic events from the existing pipeline.
-- Prepares six machine learning features.
-- Encodes categorical features using OneHotEncoder.
-- Scales numerical features using StandardScaler.
-- Detects unusual event patterns using Isolation Forest.
+The purpose is to identify unusual forensic event patterns that may deserve further investigation.
 
-### Experimental Results
-- Total events analyzed: 65
-- Normal events: 58
-- Anomalies detected: 7
-- Contamination setting: 10%
+### Machine Learning Models
 
-### Generated ML Report
+Three model configurations are implemented and compared.
 
-The enhanced investigation report is generated at:
+| Model | Features | Purpose |
+|---|---:|---|
+| Original model | 6 | Initial Isolation Forest baseline |
+| Updated model | 11 | Enhanced feature representation |
+| Advanced model | 15 | Experimental engineered feature representation |
 
-`outputs/ml_enhanced_report.md`
+The **updated 11-feature model** is used as the primary model in the Streamlit ML Analysis dashboard.
 
-### Run the ML Model
+### 11-Feature Model
 
-```bash
-python -m ml.features
-python -m ml.anomaly_model
-python -m ml.enhanced_report
+The primary model uses these features:
+
+1. Source
+2. Event type
+3. Investigation stage
+4. Process
+5. User
+6. Host
+7. Command line
+8. File path
+9. Destination port
+10. Entity confidence
+11. Hour of event
+
+Categorical features are processed using `OneHotEncoder`, and numerical features are scaled using `StandardScaler`.
+
+### Advanced 15-Feature Model
+
+The advanced model uses:
+
+**Categorical features:**
+- Source
+- Event type
+- Investigation stage
+- Process
+- User
+- Host
+
+**Numerical and engineered features:**
+- Destination port
+- Entity confidence
+- Hour of event
+- Encoded command indicator
+- Hidden window indicator
+- Command-line presence
+- File-path presence
+- LSASS target indicator
+- Memory-access indicator
+
+The advanced model uses engineered indicators instead of directly including the raw command-line and file-path fields.
+
+### Isolation Forest Configuration
+
+| Parameter | Value |
+|---|---|
+| Algorithm | Isolation Forest |
+| Learning type | Unsupervised |
+| Number of estimators | 100 |
+| Contamination | 0.10 |
+| Random state | 42 |
+
+The contamination value is an experimental assumption used to control the expected proportion of anomalies identified by the model. It is not a measured attack rate.
+
+## Machine Learning Experimental Results
+
+The bundled synthetic dataset contains **65 forensic events**.
+
+### Primary Model Results
+
+| Metric | Result |
+|---|---:|
+| Total events | 65 |
+| Normal events | 58 |
+| Detected anomalies | 7 |
+| Anomaly rate | 10.77% |
+
+### Three-Model Comparison
+
+At contamination 0.10:
+
+| Model | Detected anomalies |
+|---|---:|
+| Original 6-feature | 7 |
+| Updated 11-feature | 7 |
+| Advanced 15-feature | 7 |
+
+The models do not necessarily identify the same events.
+
+The comparison found:
+
+- 4 events detected by all three models.
+- 4 events detected by exactly two models.
+- 1 event detected by exactly one model.
+- 56 events not detected by any model.
+
+Model agreement does not prove that an event represents a cyberattack.
+
+### Ground-Truth Evaluation
+
+The synthetic dataset contains seven known attack-chain events.
+
+| Model | Detected known events | Missed known events | Detection coverage |
+|---|---:|---:|---:|
+| Original 6-feature | 4 | 3 | 57.14% |
+| Updated 11-feature | 4 | 3 | 57.14% |
+| Advanced 15-feature | 4 | 3 | 57.14% |
+
+Detection coverage is calculated as:
+
+```text
+Detection Coverage =
+(Detected Known Attack Events / Total Known Attack Events) * 100
 ```
 
-**Note:** Anomaly detections indicate unusual patterns, not confirmed
-cyberattacks. The current dataset is small and requires further
-validation before production use.
+The remaining 58 events are unlabelled, not confirmed benign events. Therefore, they must not be treated as known negative examples.
+
+### Model Stability Evaluation
+
+The models were tested at three contamination settings:
+
+- 0.05
+- 0.10
+- 0.15
+
+The experiments compare anomaly decisions across settings to understand how consistently each event is detected.
+
+The 11-feature and 15-feature models show different stability patterns. The advanced model is an experimental alternative, not automatically a more accurate model.
+
+### Feature Ablation
+
+Feature ablation experiments were performed by removing selected features and observing changes in anomaly detection.
+
+The experiments examine the influence of command-line and file-path information on the model's anomaly decisions.
+
+Removing features can cause different events to be flagged because Isolation Forest is an unsupervised algorithm. A change in anomaly decisions does not, by itself, demonstrate improved accuracy.
+
+## Streamlit Machine Learning Dashboard
+
+The Machine Learning Analysis page provides:
+
+- Primary 11-feature model information.
+- Anomaly detection summary.
+- Normal and anomalous event distribution.
+- Ranked anomaly chart and table.
+- CSV download of primary model results.
+- Three-model anomaly comparison.
+- Model agreement analysis.
+- Important event comparison.
+- Contamination comparison.
+- Event detection stability.
+- 11-feature vs 15-feature stability comparison.
+- Model evaluation limitations.
+
+## Generated Outputs
+
+Machine learning experiments generate the following files in `outputs/`:
+
+| File | Description |
+|---|---|
+| `ml_evaluation_results.csv` | Primary model results |
+| `ml_model_comparison.csv` | Original 6-feature vs updated 11-feature comparison |
+| `ml_all_models_comparison.csv` | Comparison of all three models |
+| `ml_feature_ablation.csv` | Feature ablation results |
+| `ml_ground_truth_dataset.csv` | Ground-truth dataset |
+| `ml_ground_truth_evaluation.csv` | Ground-truth evaluation |
+| `ml_stability_summary.csv` | 11-feature stability summary |
+| `ml_stability_event_details.csv` | 11-feature event stability details |
+| `ml_advanced_evaluation_results.csv` | Advanced model results |
+| `ml_advanced_stability_summary.csv` | Advanced model stability summary |
+| `ml_advanced_stability_event_details.csv` | Advanced model event stability details |
+| `ml_stability_model_comparison.csv` | 11-feature vs 15-feature stability comparison |
+| `final_ml_report.md` | Consolidated final ML report |
+| `ml_enhanced_report.md` | Earlier enhanced ML report |
+
+### Running ML Experiments
+
+Run the three-model comparison:
+
+```bash
+python -m ml.compare_all_models
+```
+
+Run the contamination stability experiment:
+
+```bash
+python -m ml.evaluate_model
+```
+
+Prepare the ground-truth dataset:
+
+```bash
+python -m ml.prepare_ground_truth
+```
+
+Evaluate the models against known attack events:
+
+```bash
+python -m ml.evaluate_ground_truth
+```
+
+Compare model stability:
+
+```bash
+python -m ml.compare_stability
+```
+
+Generate the final ML report:
+
+```bash
+python -m ml.final_ml_report
+```
+
+## Sample Data
+
+The `data/samples/` directory contains synthetic logs from the three supported sources.
+
+The scenario includes a known attack chain on host `PC-001`, associated with user `jsmith`, along with benign and unrelated activity.
+
+The seven known attack events are listed in:
+
+```text
+data/samples/ground_truth.json
+```
+
+The forensic pipeline does not use this ground-truth file to reconstruct its timeline. It is used separately for evaluation.
+
+## Limitations
+
+- The bundled dataset is synthetic and relatively small.
+- Isolation Forest identifies unusual patterns, not confirmed cyberattacks.
+- The contamination parameter is an experimental assumption.
+- The ground-truth dataset labels only seven known attack-chain events.
+- The remaining 58 events are unlabelled and cannot be assumed benign.
+- Accuracy, precision, recall and F1-score cannot be reliably calculated for the complete dataset without sufficiently labelled positive and negative examples.
+- Model agreement and stability do not establish detection correctness.
+- The 15-feature model is experimental and is not proven to outperform the 11-feature baseline.
+- Feature engineering and model performance require further validation using larger, representative forensic datasets.
+
+## Conclusion
+
+This project combines explainable rule-based digital forensic timeline reconstruction with experimental unsupervised machine learning.
+
+The rule-based pipeline extracts and correlates events across heterogeneous log sources, reconstructs suspicious activity chains and generates investigation reports.
+
+The machine learning module adds anomaly detection using three Isolation Forest configurations, feature engineering, ground-truth evaluation, model comparison and stability experiments.
+
+The updated 11-feature model serves as the primary dashboard model, while the advanced 15-feature model provides an experimental comparison.
+
+Together, these components provide a foundation for investigating unusual forensic activity while retaining explainability and acknowledging the limitations of unsupervised anomaly detection.

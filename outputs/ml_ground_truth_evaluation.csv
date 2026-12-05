@@ -1,0 +1,4 @@
+model,known_attacks,detected,missed,coverage_percent
+Original 6-feature,7,4,3,57.14
+Updated 11-feature,7,4,3,57.14
+Advanced 15-feature,7,4,3,57.14
