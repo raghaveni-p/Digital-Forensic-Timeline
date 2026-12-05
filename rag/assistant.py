@@ -9,9 +9,9 @@ import urllib.request
 from rag.retriever import ForensicRetriever
 
 
-# ---------------------------------------------------------
+# =========================================================
 # CONFIGURATION
-# ---------------------------------------------------------
+# =========================================================
 
 OLLAMA_URL = "http://localhost:11434/api/generate"
 OLLAMA_MODEL = "qwen2.5:1.5b"
@@ -20,13 +20,15 @@ OLLAMA_TIMEOUT = 240
 MIN_RELEVANCE_SCORE = 0.03
 DEFAULT_TOP_K = 5
 
+retriever = ForensicRetriever()
 
-# ---------------------------------------------------------
+
+# =========================================================
 # INTENT DETECTION
-# ---------------------------------------------------------
+# =========================================================
 
 def detect_intent(question):
-    """Identify the main forensic investigation question type."""
+    """Identify the forensic investigation question type."""
 
     q = question.lower()
 
@@ -63,197 +65,92 @@ def detect_intent(question):
     return "general"
 
 
-# ---------------------------------------------------------
-# SYSTEM PROMPT
-# ---------------------------------------------------------
+# =========================================================
+# RESULT FILTERING
+# =========================================================
 
-SYSTEM_PROMPT = """
-You are a digital forensic investigation assistant.
+def filter_results_by_intent(results, intent, question=""):
+    """Keep only documents relevant to the detected intent."""
 
-Your task is to explain forensic evidence accurately and objectively.
+    if intent in (
+        "exfiltration",
+        "powershell",
+        "credential_access"
+    ):
+        return [
+            item for item in results
+            if item.get("metadata", {}).get("type")
+            == "forensic_event"
+        ]
 
-STRICT RULES:
+    if intent == "missing_stage":
 
-1. Use only facts explicitly present in the supplied forensic evidence.
-2. Never invent event IDs, timestamps, IP addresses, users, processes,
-   commands, or investigation stages.
-3. Clearly distinguish observed evidence from possible interpretation.
-4. Do not describe suspicious activity as confirmed malicious activity
-   unless the evidence explicitly establishes that conclusion.
-5. Do not infer causation merely because events share an IP address,
-   user, host, or entity.
-6. Do not introduce unrelated events or investigation stages.
-7. If information is unavailable, explicitly say it is not available.
-8. Do not claim that files were stolen, credentials were extracted,
-   or data was compromised unless the evidence proves it.
-9. Keep the answer concise and specific to the question.
-10. Never invent investigation findings or recommendations.
+        reports = [
+            item for item in results
+            if item.get("metadata", {}).get("type")
+            == "investigation_report"
+        ]
 
-IMPORTANT:
-A large outbound network transfer can support possible data exfiltration,
-but does not independently prove that sensitive data was transferred
-or that the transfer was unauthorized.
+        chain_match = re.search(
+            r"\bC\d+\b",
+            question.upper()
+        )
 
-Port 443 is commonly used for HTTPS. The port number alone does not
-establish whether transferred data was sensitive or malicious.
+        if chain_match:
+            requested_chain = chain_match.group(0)
 
-Use exactly these four headings:
+            reports = [
+                item for item in reports
+                if str(
+                    item.get("metadata", {}).get("chain_id", "")
+                ).upper() == requested_chain
+            ]
 
-### Observed Evidence
-### Possible Interpretation
-### What Is Not Proven
-### Recommended Investigation
-"""
+        return reports
 
-
-# ---------------------------------------------------------
-# INTENT-SPECIFIC INSTRUCTIONS
-# ---------------------------------------------------------
-
-INTENT_INSTRUCTIONS = {
-
-    "exfiltration": """
-QUESTION TYPE: POSSIBLE DATA EXFILTRATION
-
-Focus only on the external upload evidence relevant to the question.
-
-Discuss only facts explicitly available in the evidence:
-- Source IP address
-- Destination IP address
-- Destination port
-- Outbound transfer volume
-- Timestamp, if available
-
-Interpretation:
-- A large outbound transfer to an external host may indicate
-  possible data exfiltration.
-- Do not call it confirmed data theft.
-- Do not assume the transferred data was sensitive.
-- Do not assume the transfer was unauthorized.
-- Port 443 is commonly used for HTTPS.
-- Port 443 does NOT prove that data was sensitive,
-  confidential, malicious, or stolen.
-- HTTPS usage does not establish the contents or purpose
-  of the transferred data.
-- Do not describe the transfer as definitely malicious.
-
-What Is Not Proven:
-- The actual contents of the transferred data.
-- Whether the transfer was authorized.
-- Whether sensitive information was disclosed.
-- The identity or intent of the person responsible.
-
-Do not discuss initial access, credential theft, PowerShell,
-privilege escalation, or lateral movement unless explicitly asked.
-
-Recommended Investigation:
-- Review firewall and network traffic records.
-- Identify the application or process responsible for the transfer.
-- Examine available file-transfer and endpoint records.
-- Verify whether the destination and transfer were authorized.
-""",
-
-    "powershell": """
-QUESTION TYPE: POWERSHELL EXECUTION
-
-Focus only on the relevant PowerShell event.
-
-Discuss:
-- Event ID
-- Timestamp, if available
-- Host and user, if available
-- Process name
-- Recorded command line
-- Suspicious flags explicitly present in the evidence
-
-Explain that flags such as -enc, -nop, and -w hidden
-can be associated with suspicious PowerShell execution.
-
-Do not claim that an encoded command successfully executed
-unless the evidence establishes successful execution.
-
-Do not discuss LSASS, credential dumping, or external uploads
-unless explicitly asked.
-
-Recommended Investigation:
-- Preserve the original command line.
-- Decode the encoded command in a controlled forensic environment.
-- Review related process creation and PowerShell logs.
-""",
-
-    "credential_access": """
-QUESTION TYPE: POSSIBLE CREDENTIAL ACCESS
-
-Focus only on the relevant CREDENTIAL_DUMP event.
-
-If the evidence describes powershell.exe opening a handle
-to lsass.exe with a memory-read indication, explain exactly that.
-
-A handle-opening or memory-read indication does not by itself
-prove that LSASS memory was successfully read or that credentials
-were extracted.
-
-Do not claim confirmed credential theft.
-Do not discuss external uploads or unrelated events unless asked.
-
-Recommended Investigation:
-- Preserve the relevant Sysmon records.
-- Review process access details and related endpoint telemetry.
-- Examine surrounding process activity.
-- Look for independent evidence of credential extraction.
-""",
-
-    "missing_stage": """
-QUESTION TYPE: MISSING INVESTIGATION STAGE
-
-Use the relevant investigation report.
-
-Identify the stage explicitly marked as missing.
-Explain that a missing stage is a gap in the reconstructed evidence.
-
-Do not claim that the missing stage definitely occurred.
-Do not invent an event ID for the missing stage.
-Do not treat a confidence score as proof that the stage occurred.
-
-Recommended Investigation:
-- Identify what additional logs or telemetry could help establish
-  whether the missing stage occurred.
-- Keep recommendations separate from observed evidence.
-""",
-
-    "general": """
-QUESTION TYPE: GENERAL FORENSIC QUESTION
-
-Answer only the question asked.
-Use the supplied evidence and distinguish observations from
-interpretations.
-Do not introduce unrelated events or conclusions.
-"""
-}
+    return results
 
 
-# ---------------------------------------------------------
-# INITIALIZE RETRIEVER
-# ---------------------------------------------------------
+def filter_context_by_sources(context, results):
+    """Keep only the context blocks belonging to selected documents."""
 
-retriever = ForensicRetriever()
+    if not context or not results:
+        return ""
 
+    allowed_ids = {
+        item.get("id")
+        for item in results
+        if item.get("id")
+    }
 
-# ---------------------------------------------------------
-# CONTEXT SANITIZATION
-# ---------------------------------------------------------
+    blocks = re.split(
+        r"(?=DOCUMENT ID:)",
+        context
+    )
+
+    filtered_blocks = []
+
+    for block in blocks:
+
+        match = re.search(
+            r"DOCUMENT ID:\s*([^\s\n]+)",
+            block
+        )
+
+        if match and match.group(1).strip() in allowed_ids:
+            filtered_blocks.append(block.strip())
+
+    return "\n\n".join(filtered_blocks).strip()
+
 
 def sanitize_context(context):
-    """
-    Remove recommendation and evidence-source sections from
-    retrieved investigation reports.
-    """
+    """Remove recommendation sections from retrieved report context."""
 
     if not context:
         return ""
 
     lines = context.splitlines()
-    cleaned_lines = []
+    cleaned = []
     skip_section = False
 
     for line in lines:
@@ -275,126 +172,265 @@ def sanitize_context(context):
             else:
                 continue
 
-        cleaned_lines.append(line)
+        cleaned.append(line)
 
-    return "\n".join(cleaned_lines).strip()
-
-
-# ---------------------------------------------------------
-# FILTER RESULTS BY INTENT
-# ---------------------------------------------------------
-
-def filter_results_by_intent(results, intent, question=""):
-    """
-    Keep only documents relevant to the detected question intent.
-    """
-
-    if intent in (
-        "exfiltration",
-        "powershell",
-        "credential_access"
-    ):
-        return [
-            item for item in results
-            if item.get("metadata", {}).get("type")
-            == "forensic_event"
-        ]
-
-    if intent == "missing_stage":
-
-        reports = [
-            item for item in results
-            if item.get("metadata", {}).get("type")
-            == "investigation_report"
-        ]
-
-        # If the question specifies a chain, retain that chain only.
-        chain_match = re.search(
-            r"\bC\d+\b",
-            question.upper()
-        )
-
-        if chain_match:
-            requested_chain = chain_match.group(0)
-
-            reports = [
-                item for item in reports
-                if str(
-                    item.get("metadata", {}).get("chain_id", "")
-                ).upper() == requested_chain
-            ]
-
-        return reports
-
-    return results
+    return "\n".join(cleaned).strip()
 
 
-# ---------------------------------------------------------
-# FILTER CONTEXT BY SOURCE IDS
-# ---------------------------------------------------------
+# =========================================================
+# GENERIC FIELD EXTRACTION
+# =========================================================
 
-def filter_context_by_sources(context, results):
-    """
-    Keep context blocks belonging to the selected source IDs.
-    """
+def extract_field(context, pattern, default="Not available"):
+    """Extract the first matching field from retrieved evidence."""
 
-    if not context or not results:
-        return ""
-
-    allowed_ids = {
-        item.get("id")
-        for item in results
-        if item.get("id")
-    }
-
-    if not allowed_ids:
-        return ""
-
-    blocks = re.split(
-        r"(?=DOCUMENT ID:)",
-        context
+    match = re.search(
+        pattern,
+        context,
+        flags=re.IGNORECASE | re.MULTILINE
     )
 
-    filtered_blocks = []
+    if match:
+        return match.group(1).strip()
 
-    for block in blocks:
+    return default
 
-        match = re.search(
-            r"DOCUMENT ID:\s*([^\s\n]+)",
-            block
+
+def extract_event_id(context):
+    return extract_field(context, r"Event ID:\s*(.+)")
+
+
+def extract_timestamp(context):
+    return extract_field(context, r"Timestamp:\s*(.+)")
+
+
+def extract_flags(context):
+    """Extract suspicious PowerShell flags from the evidence."""
+
+    match = re.search(
+        r"suspicious flags\s*\[([^\]]+)\]",
+        context,
+        flags=re.IGNORECASE
+    )
+
+    if not match:
+        return []
+
+    return re.findall(
+        r"['\"]([^'\"]+)['\"]",
+        match.group(1)
+    )
+
+
+# =========================================================
+# POWERSHELL ANSWER
+# =========================================================
+
+def build_powershell_answer(context):
+    """Create a concise, deterministic PowerShell explanation."""
+
+    event_id = extract_event_id(context)
+    timestamp = extract_timestamp(context)
+
+    host = extract_field(context, r"Host:\s*(.+)")
+    user = extract_field(context, r"User:\s*(.+)")
+    process = extract_field(context, r"Process:\s*(.+)")
+    summary = extract_field(context, r"Summary:\s*(.+)")
+
+    flags = extract_flags(context)
+
+    explanations = {
+        "-enc": (
+            "Runs an encoded command, making the command contents "
+            "less immediately readable."
+        ),
+        "-nop": (
+            "Prevents the PowerShell profile from being loaded."
+        ),
+        "-w hidden": (
+            "Starts PowerShell with its window hidden."
+        )
+    }
+
+    evidence = [
+        f"- Event ID: {event_id}",
+        f"- Timestamp: {timestamp}",
+        f"- Host: {host}",
+        f"- User: {user}",
+        f"- Process: {process}"
+    ]
+
+    if summary != "Not available":
+        evidence.append(f"- Summary: {summary}")
+
+    flag_explanations = []
+
+    for flag in flags:
+        explanation = explanations.get(
+            flag.lower(),
+            "A suspicious flag identified in the event."
         )
 
-        if match:
-            document_id = match.group(1).strip()
+        flag_explanations.append(
+            f"- `{flag}`: {explanation}"
+        )
 
-            if document_id in allowed_ids:
-                filtered_blocks.append(block.strip())
+    if not flag_explanations:
+        flag_explanations.append(
+            "- No suspicious flags could be extracted."
+        )
 
-    return "\n\n".join(filtered_blocks).strip()
+    return (
+        "### Observed Evidence\n"
+        + "\n".join(evidence)
+        + "\n\n"
+        "### Possible Interpretation\n"
+        + "\n".join(flag_explanations)
+        + "\n"
+        "The combination of encoded execution, profile suppression, "
+        "and a hidden window warrants investigation.\n\n"
+        "### What Is Not Proven\n"
+        "- The event does not establish that the encoded command "
+        "successfully executed.\n"
+        "- The flags alone do not prove malicious intent or "
+        "successful compromise.\n\n"
+        "### Recommended Investigation\n"
+        "- Decode the command in a controlled forensic environment.\n"
+        "- Review PowerShell and process-creation logs.\n"
+        "- Correlate this event with surrounding endpoint activity."
+    )
 
 
-# ---------------------------------------------------------
-# EXTRACT MISSING STAGE FROM INVESTIGATION REPORT
-# ---------------------------------------------------------
+# =========================================================
+# CREDENTIAL ACCESS ANSWER
+# =========================================================
+
+def build_credential_answer(context):
+    """Explain LSASS access without claiming confirmed credential theft."""
+
+    event_id = extract_event_id(context)
+    timestamp = extract_timestamp(context)
+
+    process = extract_field(context, r"Process:\s*(.+)")
+    summary = extract_field(context, r"Summary:\s*(.+)")
+    host = extract_field(context, r"Host:\s*(.+)")
+    user = extract_field(context, r"User:\s*(.+)")
+
+    return (
+        "### Observed Evidence\n"
+        f"- Event ID: {event_id}\n"
+        f"- Timestamp: {timestamp}\n"
+        f"- Host: {host}\n"
+        f"- User: {user}\n"
+        f"- Process: {process}\n"
+        f"- Event summary: {summary}\n\n"
+        "### Possible Interpretation\n"
+        "- LSASS is a Windows process involved in local security "
+        "and authentication operations.\n"
+        "- A process opening a handle to LSASS with a memory-read "
+        "indication can be consistent with attempted credential access.\n\n"
+        "### What Is Not Proven\n"
+        "- Opening a process handle does not prove that LSASS memory "
+        "was successfully read.\n"
+        "- The event alone does not prove that credentials were "
+        "extracted or stolen.\n\n"
+        "### Recommended Investigation\n"
+        "- Preserve the original Sysmon event.\n"
+        "- Examine process access details and related endpoint telemetry.\n"
+        "- Look for independent evidence of memory access or "
+        "credential extraction."
+    )
+
+
+# =========================================================
+# EXFILTRATION ANSWER
+# =========================================================
+
+def build_exfiltration_answer(context):
+    """Explain external upload evidence without overstating conclusions."""
+
+    event_id = extract_event_id(context)
+    timestamp = extract_timestamp(context)
+
+    summary = extract_field(context, r"Summary:\s*(.+)")
+    source_ip = extract_field(context, r"Source IP:\s*(.+)")
+    destination_ip = extract_field(context, r"Destination IP:\s*(.+)")
+    destination_port = extract_field(
+        context,
+        r"Destination Port:\s*(.+)"
+    )
+
+    volume = "Not available"
+
+    volume_match = re.search(
+        r"(\d+(?:\.\d+)?)\s*(MB|GB|KB|bytes?)",
+        summary,
+        flags=re.IGNORECASE
+    )
+
+    if volume_match:
+        volume = (
+            volume_match.group(1)
+            + " "
+            + volume_match.group(2)
+        )
+
+    if volume == "Not available":
+
+        bytes_match = re.search(
+            r"bytes_out=(\d+)",
+            context,
+            flags=re.IGNORECASE
+        )
+
+        if bytes_match:
+            transferred_bytes = int(bytes_match.group(1))
+            volume = (
+                f"{transferred_bytes / (1024 * 1024):.2f} MB"
+            )
+
+    return (
+        "### Observed Evidence\n"
+        f"- Event ID: {event_id}\n"
+        f"- Timestamp: {timestamp}\n"
+        f"- Source IP: {source_ip}\n"
+        f"- Destination IP: {destination_ip}\n"
+        f"- Destination port: {destination_port}\n"
+        f"- Outbound transfer volume: {volume}\n"
+        f"- Event summary: {summary}\n\n"
+        "### Possible Interpretation\n"
+        "- A substantial outbound transfer to an external "
+        "destination may indicate possible data exfiltration.\n"
+        "- The destination and transfer volume warrant investigation.\n\n"
+        "### What Is Not Proven\n"
+        "- The transferred data contents are not established.\n"
+        "- The evidence alone does not prove that sensitive data "
+        "was transferred or that the activity was unauthorized.\n"
+        "- Port 443 alone does not prove malicious activity.\n\n"
+        "### Recommended Investigation\n"
+        "- Review firewall and network traffic records.\n"
+        "- Identify the process or application responsible.\n"
+        "- Verify whether the destination and transfer were authorized.\n"
+        "- Examine available file-transfer and endpoint records."
+    )
+
+
+# =========================================================
+# MISSING STAGE EXTRACTION
+# =========================================================
 
 def extract_missing_stage(context):
-    """
-    Extract a stage explicitly identified as missing in a report.
-
-    This avoids depending on the language model to identify
-    a structured investigation finding.
-    """
+    """Extract a stage explicitly identified as missing."""
 
     if not context:
         return None
 
     lines = context.splitlines()
 
-    stage_pattern = re.compile(
+    pattern = re.compile(
         r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b"
     )
 
-    # First, inspect lines explicitly mentioning a missing stage.
     for index, line in enumerate(lines):
 
         if (
@@ -402,19 +438,17 @@ def extract_missing_stage(context):
             and "stage" in line.lower()
         ):
 
-            # Check this line and the next few lines.
-            nearby_text = "\n".join(
+            nearby = "\n".join(
                 lines[index:index + 4]
             )
 
-            candidates = stage_pattern.findall(
-                nearby_text.upper()
+            candidates = pattern.findall(
+                nearby.upper()
             )
 
-            # Exclude generic labels.
             candidates = [
-                candidate for candidate in candidates
-                if candidate not in {
+                item for item in candidates
+                if item not in {
                     "MISSING_STAGE",
                     "INVESTIGATION_STAGE"
                 }
@@ -423,221 +457,130 @@ def extract_missing_stage(context):
             if candidates:
                 return candidates[0]
 
-    # Second, inspect text immediately following a missing-stage marker.
-    marker = re.search(
-        r"missing.{0,30}stage",
-        context,
-        flags=re.IGNORECASE | re.DOTALL
-    )
-
-    if marker:
-
-        nearby_text = context[
-            marker.end():marker.end() + 300
-        ]
-
-        candidates = stage_pattern.findall(
-            nearby_text.upper()
-        )
-
-        candidates = [
-            candidate for candidate in candidates
-            if candidate not in {
-                "MISSING_STAGE",
-                "INVESTIGATION_STAGE"
-            }
-        ]
-
-        if candidates:
-            return candidates[0]
-
     return None
 
 
-# ---------------------------------------------------------
-# BUILD DETERMINISTIC MISSING-STAGE ANSWER
-# ---------------------------------------------------------
-
 def build_missing_stage_answer(context, sources):
-    """
-    Build a direct answer from the investigation report.
-
-    The missing stage is extracted from report evidence,
-    not generated or guessed by Ollama.
-    """
+    """Build a deterministic missing-stage answer."""
 
     missing_stage = extract_missing_stage(context)
 
     if not missing_stage:
-
         return (
             "### Observed Evidence\n"
-            "The relevant investigation report was retrieved, "
-            "but its missing-stage finding could not be extracted "
-            "reliably.\n\n"
+            "The investigation report was retrieved, but the "
+            "missing-stage finding could not be extracted reliably.\n\n"
             "### Possible Interpretation\n"
             "The available report text is insufficient to identify "
-            "the missing stage with confidence.\n\n"
+            "the missing stage.\n\n"
             "### What Is Not Proven\n"
-            "No missing investigation stage can be confirmed from "
-            "the extracted report text.\n\n"
+            "No missing stage can be confirmed from the extracted text.\n\n"
             "### Recommended Investigation\n"
             "Inspect the missing-stage section of the original "
-            "investigation report and verify its structured finding."
-        )
-
-    # Extract confidence if it appears near the missing stage.
-    confidence = None
-
-    stage_position = context.upper().find(missing_stage)
-
-    if stage_position >= 0:
-
-        nearby_text = context[
-            stage_position:stage_position + 180
-        ]
-
-        confidence_match = re.search(
-            r"confidence\s*[:=]?\s*(0?\.\d+|1(?:\.0+)?)",
-            nearby_text,
-            flags=re.IGNORECASE
-        )
-
-        if confidence_match:
-            confidence = confidence_match.group(1)
-
-    confidence_text = ""
-
-    if confidence:
-        confidence_text = (
-            f"\n- Reported missing-stage confidence: {confidence}"
+            "investigation report."
         )
 
     return (
         "### Observed Evidence\n"
-        f"- The investigation report identifies "
-        f"**{missing_stage}** as the missing stage."
-        f"{confidence_text}\n\n"
-
+        f"- The investigation report identifies **{missing_stage}** "
+        "as the missing stage.\n\n"
         "### Possible Interpretation\n"
-        f"- The reconstructed chain contains an evidence gap "
-        f"at the **{missing_stage}** stage.\n"
-        "- Additional evidence may be needed to determine "
-        "whether this activity occurred.\n\n"
-
+        f"- The reconstructed chain has an evidence gap at "
+        f"the **{missing_stage}** stage.\n"
+        "- Additional telemetry may help establish whether "
+        "this activity occurred.\n\n"
         "### What Is Not Proven\n"
         f"- The missing-stage finding does not prove that "
         f"{missing_stage} actually occurred.\n"
-        "- It does not establish that the activity was performed "
-        "successfully or by a particular person.\n\n"
-
+        "- It does not establish successful execution or "
+        "identify a responsible person.\n\n"
         "### Recommended Investigation\n"
-        "- Review Windows Security audit logs for privilege-use "
-        "and account privilege changes.\n"
-        "- Examine process creation and endpoint telemetry "
-        "for evidence of elevated execution.\n"
-        "- Correlate any additional findings with the existing "
-        "investigation timeline."
+        "- Review relevant Windows Security audit logs.\n"
+        "- Examine process-creation and endpoint telemetry.\n"
+        "- Correlate additional evidence with the existing timeline."
     )
 
 
-# ---------------------------------------------------------
-# BUILD QUESTION-SPECIFIC PROMPT
-# ---------------------------------------------------------
+# =========================================================
+# OLLAMA PROMPT FOR GENERAL QUESTIONS
+# =========================================================
 
 def build_prompt(question, context, intent):
-    """Build an intent-specific prompt."""
-
-    intent_instruction = INTENT_INSTRUCTIONS.get(
-        intent,
-        INTENT_INSTRUCTIONS["general"]
-    )
+    """Build a concise prompt for general forensic questions."""
 
     return f"""
-{SYSTEM_PROMPT}
+You are a digital forensic investigation assistant.
 
-{intent_instruction}
+Answer the question using ONLY the supplied evidence.
 
-FORENSIC EVIDENCE:
------------------
+Rules:
+- Never invent facts.
+- Distinguish observations from interpretations.
+- Do not claim malicious activity without proof.
+- Do not copy the entire evidence document.
+- Do not repeat sentences.
+- Keep the answer under 150 words.
 
+Use exactly these headings:
+
+### Observed Evidence
+### Possible Interpretation
+### What Is Not Proven
+### Recommended Investigation
+
+EVIDENCE:
 {context}
 
-INVESTIGATION QUESTION:
------------------------
-
+QUESTION:
 {question}
 
-Write the answer using exactly the four required headings.
-
-Do not add facts that are not present in the evidence.
-Do not discuss unrelated events.
+ANSWER:
 """
 
 
-# ---------------------------------------------------------
-# VALIDATE GENERATED ANSWER
-# ---------------------------------------------------------
+# =========================================================
+# CLEAN GENERATED ANSWER
+# =========================================================
 
-def validate_generated_answer(generated_answer, intent):
-    """
-    Correct a known unsupported inference in exfiltration answers.
+def clean_generated_answer(text):
+    """Remove duplicate lines and incomplete empty bullets."""
 
-    Port 443 alone cannot establish data sensitivity.
-    """
+    if not text:
+        return ""
 
-    if not generated_answer:
-        return generated_answer
+    cleaned = []
+    seen = set()
 
-    if intent != "exfiltration":
-        return generated_answer
+    for line in text.splitlines():
 
-    lines = generated_answer.splitlines()
-    validated_lines = []
+        stripped = line.strip()
 
-    unsupported_patterns = [
-        r"port 443.{0,100}(sensitive|confidential)",
-        r"(sensitive|confidential).{0,100}port 443",
-        r"indicating that the data is likely sensitive",
-        r"which means the data is sensitive"
-    ]
-
-    for line in lines:
-
-        normalized = line.lower()
-
-        if any(
-            re.search(pattern, normalized)
-            for pattern in unsupported_patterns
-        ):
+        if re.fullmatch(r"[-*•]\s*", stripped):
             continue
 
-        validated_lines.append(line)
+        if not stripped:
+            if cleaned and cleaned[-1] != "":
+                cleaned.append("")
+            continue
 
-    result = "\n".join(validated_lines).strip()
+        normalized = re.sub(
+            r"\s+",
+            " ",
+            stripped
+        ).lower()
 
-    if "443" in result:
+        if normalized in seen:
+            continue
 
-        clarification = (
-            "Port 443 is commonly used for HTTPS. "
-            "The port number alone does not establish "
-            "the sensitivity or contents of the transferred data."
-        )
+        seen.add(normalized)
+        cleaned.append(stripped)
 
-        if clarification.lower() not in result.lower():
-
-            result = result.replace(
-                "### What Is Not Proven",
-                clarification + "\n\n### What Is Not Proven",
-                1
-            )
-
-    return result
+    return "\n".join(cleaned).strip()
 
 
-# ---------------------------------------------------------
+# =========================================================
 # OLLAMA GENERATION
-# ---------------------------------------------------------
+# =========================================================
 
 def generate_with_ollama(prompt):
     """Generate an answer using the local Ollama model."""
@@ -650,8 +593,10 @@ def generate_with_ollama(prompt):
         "options": {
             "temperature": 0.1,
             "seed": 42,
-            "num_predict": 450,
-            "num_ctx": 2048
+            "num_predict": 250,
+            "num_ctx": 2048,
+            "repeat_penalty": 1.2,
+            "repeat_last_n": 128
         }
     }
 
@@ -672,147 +617,129 @@ def generate_with_ollama(prompt):
             timeout=OLLAMA_TIMEOUT
         ) as response:
 
-            response_data = json.loads(
+            result = json.loads(
                 response.read().decode("utf-8")
             )
 
-            return response_data.get(
-                "response",
-                "The model returned an empty response."
-            ).strip()
+            generated = result.get("response", "").strip()
+
+            return clean_generated_answer(generated)
 
     except urllib.error.URLError as error:
         return (
             "Unable to connect to Ollama. "
-            "Make sure Ollama is running and the model is installed. "
+            "Make sure Ollama is running. "
             f"Details: {error}"
         )
 
     except TimeoutError:
         return (
             "The Ollama request timed out. "
-            "Check that Ollama is running and try again."
+            "Please check Ollama and try again."
         )
 
     except Exception as error:
-        return (
-            "An error occurred while generating the answer: "
-            f"{error}"
-        )
+        return f"Answer generation failed: {error}"
 
 
-# ---------------------------------------------------------
+# =========================================================
 # MAIN ANSWER FUNCTION
-# ---------------------------------------------------------
+# =========================================================
 
 def answer(
     question,
     top_k=DEFAULT_TOP_K,
     min_score=MIN_RELEVANCE_SCORE
 ):
-    """
-    Retrieve forensic documents and generate an evidence-grounded answer.
-    """
+    """Retrieve forensic evidence and return an answer with sources."""
 
     if not question or not question.strip():
         return {
             "question": question,
-            "answer": "Please enter an investigation question.",
+            "answer": "Please enter a forensic investigation question.",
             "sources": []
         }
 
     question = question.strip()
 
-    # Step 1: Detect question intent.
+    # 1. Detect question intent.
     intent = detect_intent(question)
 
-    # Step 2: Retrieve relevant documents.
+    # 2. Retrieve documents.
     context, results = retriever.build_context(
         question,
         top_k=top_k,
         min_score=min_score
     )
 
-    # Step 3: Filter retrieved sources by intent.
+    # 3. Filter retrieved documents.
     filtered_results = filter_results_by_intent(
         results,
         intent,
         question
     )
 
-    # Step 4: Check whether relevant evidence exists.
+    # 4. Handle missing evidence.
     if not filtered_results:
         return {
             "question": question,
             "answer": (
-                "I could not retrieve sufficiently relevant forensic "
-                "evidence to answer this question. Please try a more "
-                "specific question or verify that the RAG index "
-                "has been built."
+                "No sufficiently relevant forensic evidence "
+                "was retrieved for this question."
             ),
             "sources": []
         }
 
-    # Step 5: Keep only context belonging to filtered sources.
+    # 5. Restrict context to selected source documents.
     context = filter_context_by_sources(
         context,
         filtered_results
     )
 
-    # Step 6: Remove report recommendations and evidence-source sections.
     context = sanitize_context(context)
 
     if not context:
         return {
             "question": question,
             "answer": (
-                "Relevant documents were retrieved, but their evidence "
-                "could not be prepared for the assistant. "
-                "Please check the document format returned by the retriever."
+                "Relevant documents were retrieved, but their "
+                "evidence text could not be extracted."
             ),
             "sources": []
         }
 
-    # Step 7: Handle missing-stage questions deterministically.
-    # This avoids asking a small language model to infer a
-    # structured finding already present in the investigation report.
-    if intent == "missing_stage":
+    # 6. Generate deterministic answers for known intents.
+    if intent == "powershell":
+        generated_answer = build_powershell_answer(context)
 
+    elif intent == "credential_access":
+        generated_answer = build_credential_answer(context)
+
+    elif intent == "exfiltration":
+        generated_answer = build_exfiltration_answer(context)
+
+    elif intent == "missing_stage":
         generated_answer = build_missing_stage_answer(
             context,
             filtered_results
         )
 
-        return {
-            "question": question,
-            "answer": generated_answer,
-            "sources": [
-                {
-                    "id": item.get("id"),
-                    "score": item.get("score"),
-                    "metadata": item.get("metadata", {})
-                }
-                for item in filtered_results
-            ]
-        }
+    # 7. Use Ollama for other questions.
+    else:
+        prompt = build_prompt(
+            question,
+            context,
+            intent
+        )
 
-    # Step 8: Build intent-specific prompt for other questions.
-    prompt = build_prompt(
-        question,
-        context,
-        intent
+        generated_answer = generate_with_ollama(prompt)
+
+    # 8. Final cleanup.
+    generated_answer = clean_generated_answer(
+        generated_answer
     )
 
-    # Step 9: Generate answer with Ollama.
-    generated_answer = generate_with_ollama(prompt)
-
-    # Step 10: Validate the generated answer.
-    generated_answer = validate_generated_answer(
-        generated_answer,
-        intent
-    )
-
-    # Step 11: Return answer and source information.
+    # 9. Return the same structure used by Streamlit.
     return {
         "question": question,
         "answer": generated_answer,
@@ -827,37 +754,36 @@ def answer(
     }
 
 
-# ---------------------------------------------------------
+# =========================================================
 # STANDALONE TEST
-# ---------------------------------------------------------
+# =========================================================
 
 if __name__ == "__main__":
 
-    question = (
+    test_questions = [
+        "Which events indicate PowerShell execution with suspicious flags?",
+        "What does a CREDENTIAL_DUMP event involving lsass.exe indicate?",
+        "What evidence supports possible data exfiltration?",
         "Which investigation stage is missing from chain C01?"
-    )
+    ]
 
-    result = answer(question)
+    for question in test_questions:
 
-    print("\nFORENSIC RAG ASSISTANT")
-    print("=" * 60)
+        result = answer(question)
 
-    print("\nQUESTION")
-    print("-" * 60)
-    print(result["question"])
+        print("\n" + "=" * 70)
+        print("QUESTION:", question)
+        print("=" * 70)
 
-    print("\nGENERATED ANSWER")
-    print("-" * 60)
-    print(result["answer"])
+        print(result["answer"])
 
-    print("\nRETRIEVED SOURCES")
-    print("-" * 60)
+        print("\nSOURCES:")
 
-    for source in result["sources"]:
-        print(
-            source["id"],
-            "|",
-            round(source["score"], 4),
-            "|",
-            source["metadata"]
-        )
+        for source in result["sources"]:
+            print(
+                source["id"],
+                "|",
+                round(source["score"], 4),
+                "|",
+                source["metadata"]
+            )

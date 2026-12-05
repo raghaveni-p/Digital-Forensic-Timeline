@@ -12,7 +12,7 @@ Features:
 
 import streamlit as st
 
-from rag.assistant import ForensicAssistant
+from rag.assistant import answer
 
 
 # --------------------------------------------------
@@ -24,17 +24,6 @@ st.set_page_config(
     page_icon="🤖",
     layout="wide"
 )
-
-
-# --------------------------------------------------
-# LOAD RAG ASSISTANT
-# --------------------------------------------------
-
-@st.cache_resource
-def load_assistant():
-    """Load the RAG assistant once and reuse it."""
-
-    return ForensicAssistant()
 
 
 # --------------------------------------------------
@@ -66,26 +55,7 @@ if "rag_history" not in st.session_state:
 
 
 # --------------------------------------------------
-# LOAD ASSISTANT
-# --------------------------------------------------
-
-try:
-
-    assistant = load_assistant()
-
-except Exception as error:
-
-    st.error(
-        "Could not load the RAG assistant."
-    )
-
-    st.exception(error)
-
-    st.stop()
-
-
-# --------------------------------------------------
-# OLLAMA STATUS
+# RAG SYSTEM INFORMATION
 # --------------------------------------------------
 
 with st.expander("About the RAG system"):
@@ -96,7 +66,7 @@ with st.expander("About the RAG system"):
 
     st.write("**LLM runtime:** Local Ollama")
 
-    st.write("**Minimum retrieval relevance:** 0.05")
+    st.write("**Minimum retrieval relevance:** 0.03")
 
     st.info(
         "Retrieved evidence supports the answer, "
@@ -149,7 +119,7 @@ if submitted:
 
             try:
 
-                response = assistant.answer(
+                response = answer(
                     question=question.strip(),
                     top_k=5
                 )
@@ -170,26 +140,29 @@ if submitted:
 
 
 # --------------------------------------------------
-# DISPLAY LATEST ANSWER
+# DISPLAY ANSWERS AND HISTORY
 # --------------------------------------------------
 
 if st.session_state.rag_history:
 
     st.divider()
 
-    st.subheader("Investigation Answer")
+    st.subheader("Investigation Answers")
 
-    for index, response in enumerate(
-        st.session_state.rag_history
-    ):
+    for response in st.session_state.rag_history:
 
         with st.container(border=True):
 
             st.markdown(
-                f"**Question:** {response['question']}"
+                f"**Question:** {response.get('question', 'Unknown')}"
             )
 
-            st.markdown(response["answer"])
+            st.markdown(
+                response.get(
+                    "answer",
+                    "No answer was generated."
+                )
+            )
 
             st.divider()
 
